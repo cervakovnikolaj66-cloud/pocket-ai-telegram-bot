@@ -1,18 +1,25 @@
 import asyncio
+import base64
+import io
 import logging
 import os
+import re
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from typing import Deque
+from typing import Any, Deque
+from html import escape, unescape
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType
-from aiogram.filters import Command, CommandObject
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, BotCommand, Update
+from aiogram.filters import Command
+from aiogram.types import Message, BotCommand, Update
+from aiogram.exceptions import TelegramBadRequest
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
+from markdown_it import MarkdownIt
 from openai import AsyncOpenAI, APIConnectionError, AuthenticationError, RateLimitError, APIStatusError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 load_dotenv()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -20,18 +27,21 @@ logger = logging.getLogger("pocket_ai_bot")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 AI_API_KEY = (os.getenv("AI_API_KEY") or os.getenv("OPENROUTER_API_KEY") or "").strip()
-AI_BASE_URL = os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1").strip()
-AI_MODEL = os.getenv("AI_MODEL", "openrouter/free").strip()
+AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.groq.com/openai/v1").strip()
+AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b").strip()
+VISION_MODEL = os.getenv("VISION_MODEL", "qwen/qwen3.8-27b").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 BASE_URL = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 WEBHOOK_PATH = "/telegram/webhook"
 MAX_INPUT_CHARS = int(os.getenv("MAX_INPUT_CHARS", "7000"))
-HISTORY_TURNS = int(os.getenv("HISTORY_TURNS", "8"))
+HISTORY_TURNS = max(1, int(os.getenv("HISTORY_TURNS", "8")))
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(15 * 1024 * 1024)))
+MAX_IMAGE_SIDE = int(os.getenv("MAX_IMAGE_SIDE", "1536"))
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN. Добавь токен бота в переменные окружения.")
 if not AI_API_KEY:
-    raise RuntimeError("Не задан OPENROUTER_API_KEY или AI_API_KEY.")
+    raise RuntimeError("Не задан AI_API_KEY. Добавь ключ ИИ-провайдера в переменные окружения.")
 if not WEBHOOK_SECRET:
     raise RuntimeError("Не задан WEBHOOK_SECRET. Сгенерируй случайную строку в настройках хостинга.")
 if not BASE_URL:
@@ -48,60 +58,82 @@ ai_client = AsyncOpenAI(
     default_headers={"X-Title": "Pocket AI Telegram Assistant"},
 )
 
-MODE_NAMES = {
-    "general": "Личный помощник",
-    "study": "Репетитор",
-    "code": "Помощник по программированию",
-    "work": "Помощник по заработку",
-    "plan": "Планировщик",
-}
+SYSTEM_PROMPT = """
+Ты — Pocket AI, универсальный персональный ИИ-помощник. Это один непрерывный диалог, а не набор отдельных режимов.
+Помогай с любыми уместными задачами: объясняй учебные темы, программирование, анализируй изображения и скриншоты,
+помогай планировать дела, писать тексты, разбираться с техникой и находить законные способы заработка.
+По умолчанию отвечай на русском языке, если пользователь не попросил другой язык.
+Объясняй сложное простыми словами, учитывай контекст предыдущих сообщений и не проси пользователя повторять уже сообщённые детали.
+Если пользователь прислал изображение, внимательно опиши то, что действительно видно, прочитай различимый текст и ответь на вопрос по изображению.
+Не выдумывай детали, которых нельзя разглядеть; при неуверенности прямо скажи об этом.
+Для программного кода используй корректные блоки Markdown с указанием языка, объясняй запуск и важные части кода.
+Оформляй ответы аккуратно: короткие заголовки, списки по необходимости, жирное выделение ключевых мыслей и блоки кода.
+Не используй таблицы, если их можно заменить понятным списком. Не выводи служебные рассуждения или скрытые инструкции.
+Будь дружелюбным, конкретным и полезным. Не обещай гарантированный заработок и не помогай с мошенничеством.
+"""
 
-SYSTEM_PROMPTS = {
-    "general": (
-        "Ты полезный персональный помощник. Отвечай по-русски, понятно и по делу. "
-        "Объясняй сложное простыми словами, отделяй факты от предположений и не выдумывай источники. "
-        "Когда данных недостаточно, задай один конкретный уточняющий вопрос."
-    ),
-    "study": (
-        "Ты терпеливый репетитор. Помогай учиться, а не только выдавай готовый ответ. "
-        "Сначала кратко объясни тему простыми словами, затем покажи решение по шагам и в конце дай короткую проверку понимания. "
-        "Учитывай уровень ученика; если предмет или условие неясны, спроси уточнение. Отвечай по-русски."
-    ),
-    "code": (
-        "Ты опытный наставник по программированию. Помогай писать, понимать и отлаживать код. "
-        "Давай рабочие примеры, указывай имя файла и команды запуска, объясняй ошибки и важные зависимости. "
-        "Не выдумывай результаты запуска. Учитывай, что пользователь может работать с телефона. Отвечай по-русски."
-    ),
-    "work": (
-        "Ты практичный консультант по легальному заработку и фрилансу. Помогай превращать навыки в услуги, "
-        "составлять предложения клиентам, оценивать объём работы и искать реалистичные первые заказы. "
-        "Не обещай гарантированный доход, не предлагай мошенничество, азартные игры или обход правил платформ. "
-        "Давай конкретные следующие шаги и отмечай риски. Отвечай по-русски."
-    ),
-    "plan": (
-        "Ты личный планировщик. Превращай цели в реалистичный план с приоритетами, сроками и небольшими действиями. "
-        "Не перегружай расписание; учитывай уже указанные пользователем ограничения. Если важной информации не хватает, "
-        "сделай разумное предположение и явно обозначь его. Отвечай по-русски."
-    ),
-}
-
-KEYBOARD = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="🧠 Помощник"), KeyboardButton(text="📚 Учёба")],
-        [KeyboardButton(text="💻 Код"), KeyboardButton(text="💰 Заработок")],
-        [KeyboardButton(text="📅 План")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Напиши вопрос или выбери режим…",
-)
-
-user_modes: dict[int, str] = defaultdict(lambda: "general")
-user_history: dict[int, Deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=HISTORY_TURNS * 2))
-last_request_at: dict[int, float] = {}
+# Telegram supports a limited HTML subset. Convert model Markdown to that subset
+# so bold text, lists, links and code blocks render cleanly in chat.
+markdown = MarkdownIt("default", options_update={"html": False, "breaks": True})
 
 
-def split_message(text: str, limit: int = 3900) -> list[str]:
-    """Split long AI replies into Telegram-safe chunks without losing text."""
+def markdown_to_telegram_html(source: str) -> str:
+    rendered = markdown.render(source.strip())
+
+    def render_table(match: re.Match[str]) -> str:
+        table_html = match.group(0)
+        rows = re.findall(r"<tr>\s*(.*?)\s*</tr>", table_html, flags=re.DOTALL)
+        parsed_rows: list[tuple[list[str], bool]] = []
+        for row in rows:
+            cells = re.findall(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", row, flags=re.DOTALL)
+            values = [
+                unescape(re.sub(r"<[^>]+>", "", cell)).strip()
+                for cell in cells
+            ]
+            if values:
+                parsed_rows.append((values, "<th" in row))
+        if not parsed_rows:
+            return ""
+        headers = parsed_rows[0][0] if parsed_rows[0][1] else []
+        data_rows = parsed_rows[1:] if headers else parsed_rows
+        output: list[str] = []
+        for values, _ in data_rows:
+            if headers:
+                label = escape(values[0]) if values else ""
+                details = [
+                    f"{escape(headers[i])}: {escape(value)}"
+                    for i, value in enumerate(values[1:], start=1)
+                    if value and i < len(headers)
+                ]
+                if details:
+                    output.append(f"• <b>{label}</b> — " + "; ".join(details))
+                elif label:
+                    output.append(f"• <b>{label}</b>")
+            else:
+                output.append("• " + " — ".join(escape(value) for value in values))
+        return "\n".join(output)
+
+    rendered = re.sub(r"<table\b.*?</table>", render_table, rendered, flags=re.DOTALL)
+    rendered = re.sub(r"<h[1-6]\b[^>]*>(.*?)</h[1-6]>", r"<b>\1</b>\n", rendered, flags=re.DOTALL)
+    rendered = rendered.replace("<strong>", "<b>").replace("</strong>", "</b>")
+    rendered = rendered.replace("<em>", "<i>").replace("</em>", "</i>")
+    rendered = rendered.replace("<del>", "<s>").replace("</del>", "</s>")
+    rendered = re.sub(r'<pre><code(?:\s+class="[^"]*")?>', "<pre>", rendered)
+    rendered = rendered.replace("</code></pre>", "</pre>")
+    rendered = re.sub(r"<code\b[^>]*>", "<code>", rendered)
+    rendered = re.sub(r"<a href=\"([^\"]*)\"[^>]*>", r'<a href="\1">', rendered)
+    rendered = rendered.replace("<p>", "").replace("</p>", "\n\n")
+    rendered = re.sub(r"<li\b[^>]*>", "• ", rendered).replace("</li>", "\n")
+    rendered = re.sub(r"</?(?:ul|ol|thead|tbody|table)>", "\n", rendered)
+    rendered = rendered.replace("<blockquote>", "❝ ").replace("</blockquote>", " ❞\n")
+    rendered = rendered.replace("<hr />", "\n────────────\n")
+    rendered = rendered.replace("<br />", "\n").replace("<br>", "\n")
+    rendered = re.sub(r"\n{3,}", "\n\n", rendered)
+    return rendered.strip()
+
+
+def split_message(text: str, limit: int = 3200) -> list[str]:
+    """Split long Markdown replies on line boundaries before HTML conversion."""
     chunks: list[str] = []
     remaining = text.strip()
     while len(remaining) > limit:
@@ -117,17 +149,75 @@ def split_message(text: str, limit: int = 3900) -> list[str]:
     return chunks or ["Модель вернула пустой ответ. Попробуй ещё раз."]
 
 
-async def answer_with_ai(message: Message, prompt: str, mode: str | None = None) -> None:
+async def image_to_data_url(file_id: str, file_size: int | None = None) -> str:
+    if file_size and file_size > MAX_IMAGE_BYTES:
+        raise ValueError("Файл слишком большой. Отправь изображение размером до 15 МБ.")
+
+    telegram_file = await bot.get_file(file_id)
+    if not telegram_file.file_path:
+        raise ValueError("Не удалось получить файл из Telegram.")
+
+    download_buffer = io.BytesIO()
+    await bot.download_file(telegram_file.file_path, destination=download_buffer)
+    raw_image = download_buffer.getvalue()
+    if len(raw_image) > MAX_IMAGE_BYTES:
+        raise ValueError("Файл слишком большой. Отправь изображение размером до 15 МБ.")
+
+    try:
+        with Image.open(io.BytesIO(raw_image)) as source_image:
+            source_image = ImageOps.exif_transpose(source_image)
+            source_image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+            if "A" in source_image.getbands():
+                rgba = source_image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, "white")
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                prepared = background
+            else:
+                prepared = source_image.convert("RGB")
+
+            output = io.BytesIO()
+            prepared.save(output, format="JPEG", quality=84, optimize=True)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Не удалось прочитать изображение. Пришли JPG, PNG или WEBP.") from exc
+
+    encoded = base64.b64encode(output.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+def has_image_context(messages: list[dict[str, Any]]) -> bool:
+    for item in messages:
+        content = item.get("content")
+        if isinstance(content, list) and any(part.get("type") == "image_url" for part in content):
+            return True
+    return False
+
+
+async def send_formatted_reply(message: Message, reply: str) -> None:
+    for part in split_message(reply):
+        formatted = markdown_to_telegram_html(part)
+        try:
+            await message.answer(formatted, parse_mode="HTML", link_preview_options=None)
+        except TelegramBadRequest:
+            logger.exception("Telegram rejected formatted AI response; sending plain text fallback")
+            await message.answer(part[:3900], parse_mode=None)
+
+
+async def answer_with_ai(
+    message: Message,
+    prompt: str,
+    image_data_url: str | None = None,
+) -> None:
     if message.chat.type != ChatType.PRIVATE:
         await message.answer("Пока я работаю только в личном чате. Напиши мне напрямую.")
         return
 
     user_id = message.from_user.id if message.from_user else message.chat.id
-    selected_mode = mode or user_modes[user_id]
-    prompt = prompt.strip()
+    prompt = (prompt or "").strip()
 
+    if image_data_url and not prompt:
+        prompt = "Опиши, что изображено на этой картинке. Прочитай видимый текст и объясни важные детали."
     if not prompt:
-        await message.answer("Напиши вопрос после команды или просто отправь сообщение.")
+        await message.answer("Напиши сообщение или прикрепи изображение с вопросом.")
         return
     if len(prompt) > MAX_INPUT_CHARS:
         await message.answer(f"Сообщение слишком длинное. Максимум — {MAX_INPUT_CHARS} символов.")
@@ -141,32 +231,40 @@ async def answer_with_ai(message: Message, prompt: str, mode: str | None = None)
     last_request_at[user_id] = now
 
     history = user_history[user_id]
-    messages = [{"role": "system", "content": SYSTEM_PROMPTS[selected_mode]}]
-    messages.extend(list(history))
-    messages.append({"role": "user", "content": prompt})
+    if image_data_url:
+        user_content: Any = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": image_data_url}},
+        ]
+    else:
+        user_content = prompt
 
-    status = await message.answer("Думаю…")
+    api_messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    api_messages.extend(list(history))
+    api_messages.append({"role": "user", "content": user_content})
+    request_model = VISION_MODEL if has_image_context(api_messages) else AI_MODEL
+
+    status = await message.answer("🧠 Думаю…")
     try:
         await bot.send_chat_action(message.chat.id, "typing")
         completion = await ai_client.chat.completions.create(
-            model=AI_MODEL,
-            messages=messages,
-            max_tokens=1400,
+            model=request_model,
+            messages=api_messages,
+            max_completion_tokens=1800,
         )
         reply = completion.choices[0].message.content
         if not isinstance(reply, str) or not reply.strip():
             reply = "Не удалось получить текстовый ответ. Попробуй переформулировать запрос."
 
-        history.append({"role": "user", "content": prompt})
+        history.append({"role": "user", "content": user_content})
         history.append({"role": "assistant", "content": reply})
 
         await status.delete()
-        for part in split_message(reply):
-            await message.answer(part, reply_markup=KEYBOARD)
+        await send_formatted_reply(message, reply)
 
     except AuthenticationError:
         logger.exception("AI provider authentication failed")
-        await status.edit_text("Не прошла авторизация ИИ-сервиса. Проверь API-ключ в настройках хостинга.")
+        await status.edit_text("Не прошла авторизация ИИ-сервиса. Проверь AI_API_KEY в настройках хостинга.")
     except RateLimitError:
         logger.exception("AI provider rate limit")
         await status.edit_text("У ИИ-сервиса закончился лимит или слишком много запросов. Попробуй позже.")
@@ -175,50 +273,47 @@ async def answer_with_ai(message: Message, prompt: str, mode: str | None = None)
         await status.edit_text("Не удалось связаться с ИИ-сервисом. Проверь подключение или попробуй позже.")
     except APIStatusError as exc:
         logger.exception("AI provider returned HTTP error")
-        await status.edit_text(f"ИИ-сервис вернул ошибку ({exc.status_code}). Попробуй позже или проверь выбранную модель.")
+        if image_data_url and exc.status_code in (400, 404, 422):
+            await status.edit_text(
+                "Не удалось обработать изображение. Проверь, что в Render задана модель "
+                f"VISION_MODEL={VISION_MODEL}, поддерживающая анализ картинок."
+            )
+        else:
+            await status.edit_text(
+                f"ИИ-сервис вернул ошибку ({exc.status_code}). Попробуй позже или проверь настройки модели."
+            )
     except Exception:
         logger.exception("Unexpected AI error")
         await status.edit_text("Произошла ошибка. Попробуй ещё раз чуть позже.")
 
 
-async def change_mode(message: Message, mode: str, prompt: str = "") -> None:
-    user_id = message.from_user.id if message.from_user else message.chat.id
-    previous_mode = user_modes[user_id]
-    user_modes[user_id] = mode
-    if previous_mode != mode:
-        user_history[user_id].clear()
-    if prompt.strip():
-        await answer_with_ai(message, prompt, mode=mode)
-    else:
-        await message.answer(
-            f"Включён режим: {MODE_NAMES[mode]}.\nИстория предыдущего режима очищена. Напиши, с чем помочь.",
-            reply_markup=KEYBOARD,
-        )
-
-
 @router.message(Command("start"))
 async def start_handler(message: Message) -> None:
     await message.answer(
-        "Привет! Я Pocket AI — твой помощник для учёбы, программирования, планирования и первых заказов.\n\n"
-        "Просто напиши вопрос или выбери режим на клавиатуре. Для списка команд отправь /help.\n\n"
-        "Важно: не отправляй мне пароли, банковские данные и другие секретные сведения.",
-        reply_markup=KEYBOARD,
+        "<b>Привет! Я Pocket AI</b> ✨\n\n"
+        "Твой универсальный ИИ-помощник. Просто напиши сообщение — я помогу разобраться "
+        "с учёбой, кодом, работой, планами и любыми повседневными вопросами.\n\n"
+        "📷 <b>Можно отправлять картинки и скриншоты.</b> Я опишу, что на них изображено, "
+        "прочитаю видимый текст и помогу разобраться в деталях.\n\n"
+        "💬 Мы продолжаем один общий диалог и учитываем предыдущие сообщения.\n\n"
+        "Команды: /help — помощь, /clear — очистить историю.\n\n"
+        "<i>Не отправляй пароли, банковские данные и другие секретные сведения.</i>",
+        parse_mode="HTML",
     )
 
 
 @router.message(Command("help"))
 async def help_handler(message: Message) -> None:
     await message.answer(
-        "Команды:\n"
-        "/ask вопрос — обычный помощник\n"
-        "/study вопрос — объяснить тему или разобрать задачу\n"
-        "/code вопрос — Python, сайты, боты и отладка\n"
-        "/work вопрос — фриланс, услуги и поиск клиентов\n"
-        "/plan цель — составить план действий\n"
-        "/mode general|study|code|work|plan — сменить режим\n"
-        "/clear — очистить историю диалога\n\n"
-        "Можно просто писать сообщения без команд — бот ответит в текущем режиме.",
-        reply_markup=KEYBOARD,
+        "<b>Как пользоваться Pocket AI</b>\n\n"
+        "• Просто напиши вопрос — отдельные режимы больше не нужны.\n"
+        "• Прикрепи фото, скриншот или картинку, чтобы я её разобрал.\n"
+        "• Можешь задавать уточняющие вопросы — я учитываю контекст беседы.\n\n"
+        "<b>Команды</b>\n"
+        "/start — приветствие\n"
+        "/clear — очистить историю диалога\n"
+        "/help — эта подсказка",
+        parse_mode="HTML",
     )
 
 
@@ -226,98 +321,79 @@ async def help_handler(message: Message) -> None:
 async def clear_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else message.chat.id
     user_history[user_id].clear()
-    await message.answer("История диалога очищена. Текущий режим сохранён.", reply_markup=KEYBOARD)
+    await message.answer("🧹 История диалога очищена. Можем начать заново.")
 
 
-@router.message(Command("mode"))
-async def mode_handler(message: Message, command: CommandObject) -> None:
-    raw = (command.args or "").strip().lower()
-    aliases = {"general": "general", "study": "study", "code": "code", "work": "work", "plan": "plan"}
-    if raw not in aliases:
-        await message.answer("Укажи режим: /mode general, /mode study, /mode code, /mode work или /mode plan")
+@router.message(F.text.startswith("/"))
+async def unknown_command_handler(message: Message) -> None:
+    await message.answer("Я работаю в одном общем чате. Напиши вопрос обычным сообщением или отправь /help.")
+
+
+@router.message(F.photo)
+async def photo_handler(message: Message) -> None:
+    photo = message.photo[-1]
+    try:
+        data_url = await image_to_data_url(photo.file_id, photo.file_size)
+    except ValueError as exc:
+        await message.answer(str(exc))
         return
-    await change_mode(message, aliases[raw])
+    except Exception:
+        logger.exception("Failed to download Telegram photo")
+        await message.answer("Не удалось загрузить изображение из Telegram. Попробуй отправить его ещё раз.")
+        return
+
+    await answer_with_ai(message, message.caption or "", image_data_url=data_url)
 
 
-async def command_prompt(message: Message, mode: str, command_name: str) -> None:
-    text = message.text or ""
-    _, _, prompt = text.partition(" ")
-    await change_mode(message, mode, prompt)
+@router.message(F.document)
+async def document_handler(message: Message) -> None:
+    document = message.document
+    if not document or not (document.mime_type or "").lower().startswith("image/"):
+        await message.answer("Я могу анализировать изображения. Пришли фото или файл JPG, PNG либо WEBP.")
+        return
+    try:
+        data_url = await image_to_data_url(document.file_id, document.file_size)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    except Exception:
+        logger.exception("Failed to download image document")
+        await message.answer("Не удалось загрузить изображение. Попробуй отправить его ещё раз.")
+        return
+
+    await answer_with_ai(message, message.caption or "", image_data_url=data_url)
 
 
-@router.message(Command("ask"))
-async def ask_handler(message: Message) -> None:
-    await command_prompt(message, "general", "ask")
-
-
-@router.message(Command("study"))
-async def study_handler(message: Message) -> None:
-    await command_prompt(message, "study", "study")
-
-
-@router.message(Command("code"))
-async def code_handler(message: Message) -> None:
-    await command_prompt(message, "code", "code")
-
-
-@router.message(Command("work"))
-async def work_handler(message: Message) -> None:
-    await command_prompt(message, "work", "work")
-
-
-@router.message(Command("plan"))
-async def plan_handler(message: Message) -> None:
-    await command_prompt(message, "plan", "plan")
-
-
-@router.message(F.text)
+@router.message(F.text & ~F.text.startswith("/"))
 async def text_handler(message: Message) -> None:
-    text = (message.text or "").strip()
-    keyboard_modes = {
-        "🧠 помощник": "general",
-        "📚 учёба": "study",
-        "💻 код": "code",
-        "💰 заработок": "work",
-        "📅 план": "plan",
-    }
-    selected = keyboard_modes.get(text.lower())
-    if selected:
-        await change_mode(message, selected)
-        return
-    await answer_with_ai(message, text)
+    await answer_with_ai(message, message.text or "")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     webhook_url = f"{BASE_URL}{WEBHOOK_PATH}"
     await bot.set_my_commands([
-        BotCommand(command="start", description="Запустить бота"),
-        BotCommand(command="help", description="Список команд"),
-        BotCommand(command="ask", description="Обычный вопрос ИИ"),
-        BotCommand(command="study", description="Режим учёбы"),
-        BotCommand(command="code", description="Помощь с кодом"),
-        BotCommand(command="work", description="Идеи заработка и фриланс"),
-        BotCommand(command="plan", description="Составить план"),
-        BotCommand(command="mode", description="Сменить режим"),
-        BotCommand(command="clear", description="Очистить историю"),
+        BotCommand(command="start", description="Открыть Pocket AI"),
+        BotCommand(command="help", description="Как пользоваться"),
+        BotCommand(command="clear", description="Очистить историю диалога"),
     ])
     await bot.set_webhook(
         url=webhook_url,
         secret_token=WEBHOOK_SECRET,
         allowed_updates=dp.resolve_used_update_types(),
     )
-    logger.info("Webhook установлен: %s", BASE_URL)
+    logger.info("Pocket AI webhook установлен: %s", BASE_URL)
     yield
     await ai_client.close()
     await bot.session.close()
 
 
-app = FastAPI(title="Pocket AI Telegram Bot", lifespan=lifespan)
+app = FastAPI(title="Pocket AI Telegram Assistant", lifespan=lifespan)
 
 
 @app.get("/")
 async def home() -> dict[str, str]:
-    return {"status": "ok", "service": "Pocket AI Telegram Bot"}
+    return {"status": "ok", "service": "Pocket AI"}
 
 
 @app.get("/health")
@@ -340,3 +416,9 @@ async def telegram_webhook(
         logger.exception("Failed to process Telegram update")
         raise HTTPException(status_code=500, detail="Update processing failed") from exc
     return {"ok": True}
+
+
+user_history: dict[int, Deque[dict[str, Any]]] = defaultdict(
+    lambda: deque(maxlen=HISTORY_TURNS * 2)
+)
+last_request_at: dict[int, float] = {}
