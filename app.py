@@ -82,7 +82,7 @@ markdown = MarkdownIt("default", options_update={"html": False, "breaks": True})
 def normalize_ai_markdown(source: str) -> str:
     """Repair common accidental backslash-escaping from model-generated Markdown."""
     # First restore escaped fence markers so code blocks can be detected.
-    source = source.replace(r"\\`", "`")
+    source = source.replace(chr(92) + chr(96), chr(96))
     parts = re.split(r"(```.*?```|~~~.*?~~~)", source, flags=re.DOTALL)
     for index in range(0, len(parts), 2):
         # Remove unnecessary escapes before Markdown punctuation outside code blocks.
