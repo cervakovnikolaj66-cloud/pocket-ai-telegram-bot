@@ -13,7 +13,7 @@ from html import escape, unescape
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command
-from aiogram.types import Message, BotCommand, Update
+from aiogram.types import Message, BotCommand, Update, ReplyKeyboardRemove
 from aiogram.exceptions import TelegramBadRequest
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -256,8 +256,7 @@ async def answer_with_ai(
         if not isinstance(reply, str) or not reply.strip():
             reply = "Не удалось получить текстовый ответ. Попробуй переформулировать запрос."
 
-        history.append({"role": "user", "content": user_content})
-        history.append({"role": "assistant", "content": reply})
+        # Do not keep base64 image data in RAM history. The assistant answer acts as\n        # a compact textual memory of the image for subsequent follow-up questions.\n        history_user_content = (\n            f"[Пользователь прислал изображение. Вопрос: {prompt}]"\n            if image_data_url else prompt\n        )\n        history.append({"role": "user", "content": history_user_content})\n        history.append({"role": "assistant", "content": reply})
 
         await status.delete()
         await send_formatted_reply(message, reply)
@@ -299,6 +298,7 @@ async def start_handler(message: Message) -> None:
         "Команды: /help — помощь, /clear — очистить историю.\n\n"
         "<i>Не отправляй пароли, банковские данные и другие секретные сведения.</i>",
         parse_mode="HTML",
+        reply_markup=ReplyKeyboardRemove(),
     )
 
 
