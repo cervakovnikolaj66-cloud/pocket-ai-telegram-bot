@@ -35,7 +35,7 @@ BASE_URL = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").
 WEBHOOK_PATH = "/telegram/webhook"
 MAX_INPUT_CHARS = int(os.getenv("MAX_INPUT_CHARS", "7000"))
 HISTORY_TURNS = max(1, int(os.getenv("HISTORY_TURNS", "8")))
-MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(15 * 1024 * 1024)))
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(12 * 1024 * 1024)))
 MAX_IMAGE_SIDE = int(os.getenv("MAX_IMAGE_SIDE", "1536"))
 
 if not BOT_TOKEN:
@@ -151,7 +151,7 @@ def split_message(text: str, limit: int = 3200) -> list[str]:
 
 async def image_to_data_url(file_id: str, file_size: int | None = None) -> str:
     if file_size and file_size > MAX_IMAGE_BYTES:
-        raise ValueError("Файл слишком большой. Отправь изображение размером до 15 МБ.")
+        raise ValueError("Файл слишком большой. Отправь изображение размером до 12 МБ.")
 
     telegram_file = await bot.get_file(file_id)
     if not telegram_file.file_path:
@@ -161,7 +161,7 @@ async def image_to_data_url(file_id: str, file_size: int | None = None) -> str:
     await bot.download_file(telegram_file.file_path, destination=download_buffer)
     raw_image = download_buffer.getvalue()
     if len(raw_image) > MAX_IMAGE_BYTES:
-        raise ValueError("Файл слишком большой. Отправь изображение размером до 15 МБ.")
+        raise ValueError("Файл слишком большой. Отправь изображение размером до 12 МБ.")
 
     try:
         with Image.open(io.BytesIO(raw_image)) as source_image:
