@@ -9,11 +9,13 @@ services:
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: OPENROUTER_API_KEY
+      - key: AI_API_KEY
         sync: false
       - key: AI_BASE_URL
-        value: https://openrouter.ai/api/v1
+        value: https://api.groq.com/openai/v1
       - key: AI_MODEL
-        value: openrouter/free
+        value: openai/gpt-oss-120b
+      - key: VISION_MODEL
+        value: qwen/qwen3.8-27b
       - key: WEBHOOK_SECRET
         generateValue: true
