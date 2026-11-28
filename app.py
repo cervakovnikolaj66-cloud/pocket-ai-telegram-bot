@@ -256,7 +256,14 @@ async def answer_with_ai(
         if not isinstance(reply, str) or not reply.strip():
             reply = "Не удалось получить текстовый ответ. Попробуй переформулировать запрос."
 
-        # Do not keep base64 image data in RAM history. The assistant answer acts as\n        # a compact textual memory of the image for subsequent follow-up questions.\n        history_user_content = (\n            f"[Пользователь прислал изображение. Вопрос: {prompt}]"\n            if image_data_url else prompt\n        )\n        history.append({"role": "user", "content": history_user_content})\n        history.append({"role": "assistant", "content": reply})
+        # Do not keep base64 image data in RAM history. The assistant answer acts as
+        # a compact textual memory of the image for subsequent follow-up questions.
+        history_user_content = (
+            f"[Пользователь прислал изображение. Вопрос: {prompt}]"
+            if image_data_url else prompt
+        )
+        history.append({"role": "user", "content": history_user_content})
+        history.append({"role": "assistant", "content": reply})
 
         await status.delete()
         await send_formatted_reply(message, reply)
