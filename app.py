@@ -69,6 +69,8 @@ SYSTEM_PROMPT = """
 Для программного кода используй корректные блоки Markdown с указанием языка, объясняй запуск и важные части кода.
 Оформляй ответы аккуратно: короткие заголовки, списки по необходимости, жирное выделение ключевых мыслей и блоки кода.
 Не используй таблицы, если их можно заменить понятным списком. Не выводи служебные рассуждения или скрытые инструкции.
+Пиши обычный Markdown без экранирования символов обратными слешами: используй **жирный текст**, заголовки через ##, обычные маркированные списки и fenced-блоки кода. Не выводи последовательности вроде \\*\\*, \\## или \\| вместо форматирования.
+Когда пользователь просит составить расписание или план на конкретный день, не придумывай время подъёма, начало смены, длительность работы или встречи. Если этих данных нет и они важны, задай один короткий уточняющий вопрос. Если можно составить полезный план без точных часов, используй относительные блоки («после пробуждения», «перед работой», «после смены») и явно обозначай предположения.
 Будь дружелюбным, конкретным и полезным. Не обещай гарантированный заработок и не помогай с мошенничеством.
 """
 
@@ -77,8 +79,20 @@ SYSTEM_PROMPT = """
 markdown = MarkdownIt("default", options_update={"html": False, "breaks": True})
 
 
+def normalize_ai_markdown(source: str) -> str:
+    """Repair common accidental backslash-escaping from model-generated Markdown."""
+    # First restore escaped fence markers so code blocks can be detected.
+    source = source.replace(r"\\`", "`")
+    parts = re.split(r"(```.*?```|~~~.*?~~~)", source, flags=re.DOTALL)
+    for index in range(0, len(parts), 2):
+        # Remove unnecessary escapes before Markdown punctuation outside code blocks.
+        parts[index] = re.sub(r"\\([\\*_{}\[\]()#+\-.!|>~])", r"\1", parts[index])
+    return "".join(parts)
+
+
 def markdown_to_telegram_html(source: str) -> str:
-    rendered = markdown.render(source.strip())
+    source = normalize_ai_markdown(source.strip())
+    rendered = markdown.render(source)
 
     def render_table(match: re.Match[str]) -> str:
         table_html = match.group(0)
